@@ -1,6 +1,7 @@
 import requests, threading, json, random, time, re, os, gzip, argparse, html, tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from email.utils import parsedate_to_datetime
 from urllib.parse import unquote
@@ -189,11 +190,89 @@ def get_job_metadata():
     }
 
 
+class _RateLimiter:
+    """Spaces requests from all threads to at most `per_second`, and lets one
+    refusal pause every thread."""
+
+    def __init__(self, per_second, clock=time.monotonic, sleep=time.sleep):
+        self.interval = 1.0 / per_second
+        self.clock = clock
+        self.sleep = sleep
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+    def wait(self):
+        with self.lock:
+            now = self.clock()
+            slot = max(now, self.next_at)
+            self.next_at = slot + self.interval
+        if slot > now:
+            self.sleep(slot - now)
+
+    def pause(self, seconds):
+        with self.lock:
+            self.next_at = max(self.next_at, self.clock() + seconds)
+
+
+# Greenhouse refuses a client that sends too many requests: in the runs of
+# 2026-12-26 to 12-28 some 500 to 750 companies answered, then none did for 20
+# to 45 seconds. Roughly ten requests a second got through overall, so half
+# of that leaves some room.
+GREENHOUSE_REQUESTS_PER_SECOND = 5
+GREENHOUSE_REFUSED = (403, 406, 429, 503)
+# Seconds every worker waits after a refusal; together they outlast the block.
+GREENHOUSE_BACKOFF = (15, 30, 60)
+GREENHOUSE_MAX_WAIT = 120
+# Companies in a row refused on every try before the rest are skipped, so a
+# lasting block cannot run the job into its 6-hour timeout.
+GREENHOUSE_GIVE_UP_AFTER = 30
+
+
+class GreenhouseClient:
+    """All Greenhouse requests, through one shared limiter with backoff."""
+
+    def __init__(self, get=requests.get, limiter=None):
+        self.http_get = get
+        self.limiter = limiter or _RateLimiter(GREENHOUSE_REQUESTS_PER_SECOND)
+        self.lock = threading.Lock()
+        self.refused_in_a_row = 0
+        self.last_refusal = None
+
+    def get(self, url):
+        """Returns the response, which is still a refusal when every retry was
+        refused. After GREENHOUSE_GIVE_UP_AFTER of those in a row, returns the
+        last one without sending anything."""
+        for backoff in (*GREENHOUSE_BACKOFF, None):
+            if self.refused_in_a_row >= GREENHOUSE_GIVE_UP_AFTER:
+                return self.last_refusal
+            self.limiter.wait()
+            response = self.http_get(url, timeout=30)
+            if response.status_code not in GREENHOUSE_REFUSED:
+                with self.lock:
+                    if self.refused_in_a_row < GREENHOUSE_GIVE_UP_AFTER:
+                        self.refused_in_a_row = 0
+                return response
+            if backoff is not None:
+                retry_after = response.headers.get("Retry-After", "")
+                if retry_after.isdecimal():
+                    backoff = max(backoff, int(retry_after))
+                self.limiter.pause(min(backoff, GREENHOUSE_MAX_WAIT))
+        with self.lock:
+            self.refused_in_a_row += 1
+            self.last_refusal = response
+            if self.refused_in_a_row == GREENHOUSE_GIVE_UP_AFTER:
+                print(f"  Greenhouse keeps refusing (HTTP {response.status_code}), skipping the rest")
+        return response
+
+
+GREENHOUSE_CLIENT = GreenhouseClient()
+
+
 def fetch_company_jobs_greenhouse(slug):
     """Fetch all jobs for a company."""
     try:
         url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
-        response = requests.get(url, timeout=30)
+        response = GREENHOUSE_CLIENT.get(url)
 
         if response.status_code == 200:
             data = response.json()
@@ -1012,30 +1091,6 @@ class JoinRateLimitError(Exception):
     """join.com still refused after every retry."""
 
 
-class _RateLimiter:
-    """Spaces requests from all threads to at most `per_second`, and lets one
-    refusal pause every thread."""
-
-    def __init__(self, per_second, clock=time.monotonic, sleep=time.sleep):
-        self.interval = 1.0 / per_second
-        self.clock = clock
-        self.sleep = sleep
-        self.lock = threading.Lock()
-        self.next_at = 0.0
-
-    def wait(self):
-        with self.lock:
-            now = self.clock()
-            slot = max(now, self.next_at)
-            self.next_at = slot + self.interval
-        if slot > now:
-            self.sleep(slot - now)
-
-    def pause(self, seconds):
-        with self.lock:
-            self.next_at = max(self.next_at, self.clock() + seconds)
-
-
 def _join_is_rate_limited(response):
     if response.status_code == 429:
         return True
@@ -1361,11 +1416,12 @@ def fetch_all_jobs(companies, fetcher, platform="ATS"):
     active_companies = {}
     failed = 0
     challenged = 0
+    failed_statuses = Counter()
     new_dead = set()
 
     MAX_WORKERS = {
         "bamboohr": 10,
-        "greenhouse": 30,
+        "greenhouse": 10,
         "ashby": 5,
         "lever": 30,
         "workday": 50,
@@ -1391,6 +1447,7 @@ def fetch_all_jobs(companies, fetcher, platform="ATS"):
                 print(f"  [{i}/{len(live_companies)}] {slug}: {len(jobs)} jobs")
             else:
                 failed += 1
+                failed_statuses[status_code] += 1
                 # Only cache permanent failures
                 if status_code in (404, 410):
                     new_dead.add(slug)
@@ -1408,6 +1465,10 @@ def fetch_all_jobs(companies, fetcher, platform="ATS"):
     print(f"  Companies checked: {len(live_companies)}")
     print(f"  Companies with jobs: {len(active_companies)}")
     print(f"  Failed/empty: {failed}")
+    if failed_statuses:
+        # 200 = answered with no jobs, None = no usable answer
+        by_status = ", ".join(f"{k}: {n:,}" for k, n in failed_statuses.most_common())
+        print(f"  Failed/empty by status: {by_status}")
     if challenged:
         print(f"  Blocked by a Cloudflare bot challenge: {challenged:,}")
     print(f"  Newly dead: {len(new_dead)}")
